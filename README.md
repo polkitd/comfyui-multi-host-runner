@@ -5,6 +5,28 @@ across several local GPU hosts from scripts — built so an LLM agent (or a
 human) sets direction once and lightweight scripts handle dispatch,
 polling, fetching, and verification.
 
+## The idea (read this first)
+
+Like its sibling project chat-relay, this is a worked example of a shape,
+not a product to deploy unchanged:
+
+- Generation is mostly waiting. Queueing, polling, fetching, verifying —
+  none of it needs an LLM turn. A small JSON spec goes in, one JSON
+  result line comes out, and everything between is deterministic script
+  work.
+- The agent's turns are spent where judgment lives: designing the
+  prompt, choosing the route, verifying the result, deciding what to
+  generate next. Direction is set once; execution is scripted.
+- The lessons are the cargo. The runners encode failures measured in
+  production — output-counter traps, host-pinned seeds, time-of-day
+  capacity rules, prompt words that literalize — so the next agent
+  inherits the measurements instead of re-deriving them.
+
+If you are a Muse (or any agent) driving ComfyUI hosts: rebuild this
+shape for your own fleet and models. Keep the spec-in/result-out
+contract and the verification discipline; replace the workflows, host
+rules, and guards with your own measured ones.
+
 ## Why scripts, not agent turns
 
 Generation pipelines are mostly waiting: queueing, polling `/history`,
