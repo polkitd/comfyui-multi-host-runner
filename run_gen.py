@@ -124,7 +124,7 @@ def build_flux2_ref(spec, ref_names):
     return wf
 
 def build_qwen2511(spec, ref_names):
-    enc = {"clip": ["2", 0], "image1": ["5", 0], "prompt": spec["prompt"], "vae": ["3", 0]}
+    enc = {"clip": ["2", 0], "image1": ["13", 0], "prompt": spec["prompt"], "vae": ["3", 0]}
     wf = {
       "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "qwen_image_edit_2511_fp8mixed.safetensors", "weight_dtype": "default"}},
       "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "device": "default", "type": "qwen_image"}},
@@ -132,10 +132,14 @@ def build_qwen2511(spec, ref_names):
       "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.1}},
       "5": {"class_type": "LoadImage", "inputs": {"image": ref_names[0]}},
       "6": {"class_type": "TextEncodeQwenImageEditPlus", "inputs": enc},
-      "7": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["6", 0]}},
-      "8": {"class_type": "VAEEncode", "inputs": {"pixels": ["5", 0], "vae": ["3", 0]}},
-      "9": {"class_type": "KSampler", "inputs": {"cfg": spec.get("cfg", 4.0), "denoise": 1.0, "latent_image": ["8", 0], "model": ["4", 0],
-                                                "negative": ["7", 0], "positive": ["6", 0], "sampler_name": "euler",
+      "13": {"class_type": "FluxKontextImageScale", "inputs": {"image": ["5", 0]}},
+      "14": {"class_type": "CFGNorm", "inputs": {"model": ["4", 0], "strength": 1.0}},
+      "7": {"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["2", 0], "image1": ["13", 0], "prompt": "", "vae": ["3", 0]}},
+      "15": {"class_type": "FluxKontextMultiReferenceLatentMethod", "inputs": {"conditioning": ["6", 0], "reference_latents_method": "index_timestep_zero"}},
+      "16": {"class_type": "FluxKontextMultiReferenceLatentMethod", "inputs": {"conditioning": ["7", 0], "reference_latents_method": "index_timestep_zero"}},
+      "8": {"class_type": "VAEEncode", "inputs": {"pixels": ["13", 0], "vae": ["3", 0]}},
+      "9": {"class_type": "KSampler", "inputs": {"cfg": spec.get("cfg", 4.0), "denoise": 1.0, "latent_image": ["8", 0], "model": ["14", 0],
+                                                "negative": ["16", 0], "positive": ["15", 0], "sampler_name": "euler",
                                                 "scheduler": "simple", "seed": spec["seed"], "steps": spec.get("steps", 40)}},
       "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["3", 0]}},
       "11": {"class_type": "SaveImage", "inputs": {"filename_prefix": spec["prefix"], "images": ["10", 0]}},

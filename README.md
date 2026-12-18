@@ -126,6 +126,20 @@ Both print exactly one JSON line on stdout; progress goes to stderr.
   your installation).
 - Python 3 with Pillow; `ffmpeg`/`ffprobe` for frame extraction.
 
+## Update history
+
+- 2026-12-19: Qwen Image Edit 2511 route corrected to the official
+  workflow (`FluxKontextImageScale`,
+  `FluxKontextMultiReferenceLatentMethod` with
+  `index_timestep_zero`, `CFGNorm`, empty-prompt negative encode).
+  The earlier builder omitted those nodes, which showed up as mottled
+  skin in edits. The same class of mistake — reusing an img2img
+  pattern where a model expects its own conditioning nodes — is
+  documented for FLUX.2, FLUX.3 Klein, Qwen Image 2.1 and HiDream
+  E1.1 in the companion repository
+  [comfyui-edit-workflow-notes](https://github.com/polkitd/comfyui-edit-workflow-notes).
+  Worth a look if your edit model "almost" follows the reference.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
