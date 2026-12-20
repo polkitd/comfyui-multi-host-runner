@@ -29,7 +29,7 @@ prompt_id, duration_s, seed, frames, fps} or {ok:false, error}.
 Progress goes to stderr. The frame sheet (PIL contact sheet of sampled
 frames) is written next to the video for verification.
 """
-import json, os, re, subprocess, sys, time, urllib.request, urllib.parse, uuid
+import json, math, os, re, subprocess, sys, time, urllib.request, urllib.parse, uuid
 from datetime import datetime, timezone, timedelta
 
 import os
@@ -58,6 +58,88 @@ DEFAULT_SIGMAS = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.42187
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
+
+def fail(msg, **extra):
+    print(json.dumps({"ok": False, "error": msg, **extra}))
+    sys.exit(1)
+
+PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+REF_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+class SpecError(ValueError):
+    pass
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+def _is_num(v):
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v))
+
+def validate_safe_filename(name, what="filename"):
+    """Reject path traversal / header injection in server- or spec-supplied names."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        raise SpecError(f"invalid {what}: {name!r}")
+    if name != os.path.basename(name) or "/" in name or "\\" in name:
+        raise SpecError(f"invalid {what} (path separators not allowed): {name!r}")
+    if any(c in name for c in '\r\n"\x00'):
+        raise SpecError(f"invalid {what}: {name!r}")
+    if not SAFE_FILE_RE.match(name):
+        raise SpecError(f"invalid {what} (allowed: A-Za-z0-9._-): {name!r}")
+    return name
+
+def safe_join(out_dir, filename):
+    validate_safe_filename(filename, "output filename")
+    out_real = os.path.realpath(out_dir)
+    dest = os.path.realpath(os.path.join(out_real, filename))
+    if os.path.commonpath([out_real, dest]) != out_real or dest == out_real:
+        raise SpecError(f"output filename escapes out_dir: {filename!r}")
+    if os.path.islink(os.path.join(out_dir, filename)):
+        raise SpecError(f"refusing to write through symlink: {filename!r}")
+    return dest
+
+def atomic_write(dest, blob):
+    tmp = f"{dest}.tmp-{uuid.uuid4().hex}"
+    try:
+        with open(tmp, "xb") as f:
+            f.write(blob)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def validate_spec(spec):
+    if not isinstance(spec, dict):
+        raise SpecError("spec must be a JSON object")
+    if not isinstance(spec.get("prompt"), str) or not spec["prompt"].strip():
+        raise SpecError("prompt must be a non-empty string")
+    if not _is_int(spec.get("seed")) or not (0 <= spec["seed"] <= 2**63 - 1):
+        raise SpecError(f"seed must be an int in [0, 2**63), got {spec.get('seed')!r}")
+    if not isinstance(spec.get("prefix"), str) or not PREFIX_RE.match(spec["prefix"]):
+        raise SpecError(f"prefix must match {PREFIX_RE.pattern}, got {spec.get('prefix')!r}")
+    first = spec.get("first_frame")
+    if not isinstance(first, str) or not os.path.isfile(os.path.expanduser(first)):
+        raise SpecError(f"first_frame not found: {first!r}")
+    if os.path.splitext(first)[1].lower() not in REF_EXTS:
+        raise SpecError(f"first_frame extension must be one of {sorted(REF_EXTS)}: {first!r}")
+    machine = spec.get("machine", "auto")
+    if machine != "auto" and machine not in MACHINES:
+        raise SpecError(f"machine must be 'auto' or one of {sorted(MACHINES)}, got {machine!r}")
+    for k in ("width", "height"):
+        if k in spec and (not _is_int(spec[k]) or not (16 <= spec[k] <= 8192)
+                          or spec[k] % 32):
+            raise SpecError(f"{k} must be an int in [16, 8192] divisible by 32, got {spec[k]!r}")
+    if "seconds" in spec and (not _is_num(spec["seconds"]) or spec["seconds"] <= 0):
+        raise SpecError(f"seconds must be a positive number, got {spec['seconds']!r}")
+    if "frames" in spec and (not _is_int(spec["frames"]) or spec["frames"] <= 0):
+        raise SpecError(f"frames must be a positive int, got {spec['frames']!r}")
+    if "strength" in spec and not _is_num(spec["strength"]):
+        raise SpecError(f"strength must be a finite number, got {spec['strength']!r}")
+    for k in ("negative", "sigmas", "out_dir", "last_frame_out"):
+        if k in spec and not isinstance(spec[k], str):
+            raise SpecError(f"{k} must be a string")
+    return spec
 
 def http_json(url, payload=None, timeout=30):
     data = json.dumps(payload).encode() if payload is not None else None
@@ -104,19 +186,29 @@ def pick_machine(want):
     return best
 
 def upload_image(ip, path, unique_name):
+    ext = os.path.splitext(unique_name)[1].lower()
+    if ext not in REF_EXTS:
+        raise SpecError(f"upload extension must be one of {sorted(REF_EXTS)}: {unique_name!r}")
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_",
+                  os.path.splitext(os.path.basename(unique_name))[0]) or "still"
+    # Unique per upload (uuid) + overwrite=false: parallel jobs sharing a
+    # basename can no longer clobber each other's start still.
+    unique_name = validate_safe_filename(
+        f"{stem}_{uuid.uuid4().hex}{ext}", "upload filename")
     boundary = uuid.uuid4().hex
     with open(path, "rb") as f:
         blob = f.read()
     body = b""
     body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{unique_name}\"\r\nContent-Type: image/png\r\n\r\n".encode()
     body += blob + b"\r\n"
-    body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n".encode()
+    body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\nfalse\r\n".encode()
     body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\ninput\r\n".encode()
     body += f"--{boundary}--\r\n".encode()
     req = urllib.request.Request(f"http://{ip}:8188/upload/image", data=body,
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
     with opener.open(req, timeout=60) as r:
-        return json.load(r)["name"]
+        stored = json.load(r).get("name")
+    return validate_safe_filename(stored, "uploaded image name")
 
 def frames_for(spec):
     if spec.get("frames"):
@@ -187,15 +279,14 @@ def extract_frames(video_path, out_dir, stem, count=8):
     return frames, sheet_path
 
 def main():
-    spec = json.load(open(sys.argv[1]))
+    if len(sys.argv) != 2:
+        fail("usage: run_ltx.py <spec.json>")
+    with open(sys.argv[1]) as f:
+        spec = validate_spec(json.load(f))
     for pat in BANNED:
         if re.search(pat, spec["prompt"], re.I):
-            print(json.dumps({"ok": False, "error": f"banned word {pat!r} in prompt"}))
-            return
+            fail(f"banned word {pat!r} in prompt")
     w, h = spec.get("width", 512), spec.get("height", 768)
-    if w % 32 or h % 32:
-        print(json.dumps({"ok": False, "error": "width/height must be divisible by 32"}))
-        return
     frames = frames_for(spec)
     machine = pick_machine(spec.get("machine", "auto"))
     ip = MACHINES[machine]
@@ -204,7 +295,8 @@ def main():
     from PIL import Image
     out_dir = os.path.expanduser(spec.get("out_dir", "~/workspace/comfyui"))
     os.makedirs(out_dir, exist_ok=True)
-    input_png = os.path.join(out_dir, f"{spec['prefix']}_input_{spec['seed']}.png")
+    input_png = os.path.join(
+        out_dir, f"{spec['prefix']}_input_{spec['seed']}_{uuid.uuid4().hex}.png")
     with Image.open(os.path.expanduser(spec["first_frame"])) as im:
         im.convert("RGB").resize((w, h)).save(input_png)
     image_name = upload_image(ip, input_png, os.path.basename(input_png))
@@ -213,7 +305,9 @@ def main():
     wf = build_workflow(spec, image_name, w, h, frames)
     t0 = time.time()
     resp = http_json(f"http://{ip}:8188/prompt", {"prompt": wf, "client_id": f"run_ltx_{spec['seed']}"})
-    pid = resp["prompt_id"]
+    pid = resp.get("prompt_id") if isinstance(resp, dict) else None
+    if not pid:
+        fail(f"submit failed, no prompt_id in response {resp!r}", machine=machine)
     log(f"submitted prompt_id={pid}")
     deadline = t0 + 3600
     while time.time() < deadline:
@@ -223,32 +317,41 @@ def main():
             st = entry.get("status", {})
             if st.get("completed"):
                 if st.get("status_str") != "success":
-                    print(json.dumps({"ok": False, "error": f"job status {st.get('status_str')}",
-                                      "machine": machine, "prompt_id": pid}))
-                    return
+                    fail(f"job status {st.get('status_str')}",
+                         machine=machine, prompt_id=pid)
                 outs = []
                 for node_out in entry.get("outputs", {}).values():
                     for key in ("videos", "gifs", "images"):
                         outs += node_out.get(key, [])
                 if not outs:
-                    print(json.dumps({"ok": False, "error": "no video outputs",
-                                      "machine": machine, "prompt_id": pid}))
-                    return
+                    fail("no video outputs", machine=machine, prompt_id=pid)
                 vid = outs[0]
-                q = urllib.parse.urlencode({"filename": vid["filename"],
-                                            "subfolder": vid.get("subfolder", ""),
+                if not isinstance(vid, dict):
+                    fail(f"invalid video output entry {vid!r}",
+                         machine=machine, prompt_id=pid)
+                filename = validate_safe_filename(vid.get("filename"),
+                                                  "output filename")
+                subfolder = vid.get("subfolder", "")
+                if not isinstance(subfolder, str) or (
+                        subfolder and (".." in subfolder.split("/")
+                                       or subfolder.startswith("/"))):
+                    fail(f"invalid output subfolder {subfolder!r}",
+                         machine=machine, prompt_id=pid)
+                if vid.get("type", "output") not in ("output", "input", "temp"):
+                    fail(f"invalid output type {vid.get('type')!r}",
+                         machine=machine, prompt_id=pid)
+                q = urllib.parse.urlencode({"filename": filename,
+                                            "subfolder": subfolder,
                                             "type": vid.get("type", "output")})
                 with opener.open(f"http://{ip}:8188/view?{q}", timeout=300) as r:
                     blob = r.read()
-                dest = os.path.join(out_dir, vid["filename"])
-                with open(dest, "wb") as f:
-                    f.write(blob)
+                dest = safe_join(out_dir, filename)
+                atomic_write(dest, blob)
                 size = os.path.getsize(dest)
                 if size != len(blob):
-                    print(json.dumps({"ok": False, "error": f"size mismatch fetched {len(blob)} vs disk {size}",
-                                      "machine": machine, "prompt_id": pid}))
-                    return
-                stem = os.path.splitext(vid["filename"])[0]
+                    fail(f"size mismatch fetched {len(blob)} vs disk {size}",
+                         machine=machine, prompt_id=pid)
+                stem = os.path.splitext(filename)[0]
                 frame_paths, sheet = extract_frames(dest, out_dir, stem)
                 result = {"ok": True, "file": dest, "bytes": size, "frame_sheet": sheet,
                           "machine": machine, "prompt_id": pid,
@@ -262,8 +365,12 @@ def main():
                 print(json.dumps(result))
                 return
         time.sleep(10)
-    print(json.dumps({"ok": False, "error": "timeout waiting for completion",
-                      "machine": machine, "prompt_id": pid}))
+    fail("timeout waiting for completion", machine=machine, prompt_id=pid)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        fail(f"{type(e).__name__}: {e}")

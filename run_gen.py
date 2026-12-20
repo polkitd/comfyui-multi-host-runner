@@ -19,7 +19,7 @@ Spec fields:
 Prints ONE JSON line on stdout: {ok, file, bytes, machine, prompt_id,
 duration_s, seed, route} or {ok:false, error}. Progress goes to stderr.
 """
-import json, os, re, sys, time, urllib.request, urllib.parse, uuid
+import json, math, os, re, sys, time, urllib.request, urllib.parse, uuid
 
 import os
 def _load_machines():
@@ -39,6 +39,95 @@ TIE_ORDER = list(MACHINES)  # config order = dispatch preference
 
 BANNED = (r'\bpins?\b', r'\bneedles?\b', r'\bspikes?\b', r'\bwrapp?(ed|ing|s)?\b')
 
+
+PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+REF_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+ROUTES = {"flux2_t2i", "flux2_ref", "qwen2511_edit"}
+REF_COUNTS = {"flux2_t2i": (0, 0), "flux2_ref": (1, 2), "qwen2511_edit": (1, 2)}
+
+class SpecError(ValueError):
+    pass
+
+def fail(msg, **extra):
+    """All failures: exactly one JSON line on stdout, nonzero exit."""
+    print(json.dumps({"ok": False, "error": str(msg), **extra}))
+    sys.exit(1)
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+def validate_safe_filename(name, what="filename"):
+    """Reject path traversal / header injection in server- or spec-supplied names."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        raise SpecError(f"invalid {what}: {name!r}")
+    if name != os.path.basename(name) or "/" in name or "\\" in name:
+        raise SpecError(f"invalid {what} (path separators not allowed): {name!r}")
+    if any(c in name for c in '\r\n"\x00') or ".." in name.split("."):
+        raise SpecError(f"invalid {what}: {name!r}")
+    if not SAFE_FILE_RE.match(name):
+        raise SpecError(f"invalid {what} (allowed: A-Za-z0-9._-): {name!r}")
+    return name
+
+def safe_join(out_dir, filename):
+    validate_safe_filename(filename, "output filename")
+    out_real = os.path.realpath(out_dir)
+    dest = os.path.realpath(os.path.join(out_real, filename))
+    if os.path.commonpath([out_real, dest]) != out_real or dest == out_real:
+        raise SpecError(f"output filename escapes out_dir: {filename!r}")
+    if os.path.islink(os.path.join(out_dir, filename)):
+        raise SpecError(f"refusing to write through symlink: {filename!r}")
+    return dest
+
+def atomic_write(dest, blob):
+    tmp = f"{dest}.tmp-{uuid.uuid4().hex}"
+    try:
+        with open(tmp, "xb") as f:
+            f.write(blob)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def validate_spec(spec):
+    if not isinstance(spec, dict):
+        raise SpecError("spec must be a JSON object")
+    route = spec.get("route")
+    if route not in ROUTES:
+        raise SpecError(f"route must be one of {sorted(ROUTES)}, got {route!r}")
+    if not isinstance(spec.get("prompt"), str) or not spec["prompt"].strip():
+        raise SpecError("prompt must be a non-empty string")
+    if not _is_int(spec.get("seed")) or not (0 <= spec["seed"] <= 2**63 - 1):
+        raise SpecError(f"seed must be an int in [0, 2**63), got {spec.get('seed')!r}")
+    if not isinstance(spec.get("prefix"), str) or not PREFIX_RE.match(spec["prefix"]):
+        raise SpecError(f"prefix must match {PREFIX_RE.pattern}, got {spec.get('prefix')!r}")
+    refs = spec.get("refs", [])
+    if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
+        raise SpecError("refs must be a list of path strings")
+    lo, hi = REF_COUNTS[route]
+    if not (lo <= len(refs) <= hi):
+        raise SpecError(f"{route} requires {lo}-{hi} refs, got {len(refs)}")
+    for r in refs:
+        if os.path.splitext(r)[1].lower() not in REF_EXTS:
+            raise SpecError(f"ref extension must be one of {sorted(REF_EXTS)}: {r!r}")
+        if not os.path.isfile(r):
+            raise SpecError(f"ref not found: {r!r}")
+    machine = spec.get("machine", "auto")
+    if machine != "auto" and machine not in MACHINES:
+        raise SpecError(f"machine must be 'auto' or one of {sorted(MACHINES)}, got {machine!r}")
+    for k in ("width", "height"):
+        if k in spec and (not _is_int(spec[k]) or not (16 <= spec[k] <= 8192)):
+            raise SpecError(f"{k} must be an int in [16, 8192], got {spec[k]!r}")
+    if "steps" in spec and (not _is_int(spec["steps"]) or not (1 <= spec["steps"] <= 200)):
+        raise SpecError(f"steps must be an int in [1, 200], got {spec['steps']!r}")
+    for k in ("guidance", "cfg"):
+        if k in spec and (isinstance(spec[k], bool) or not isinstance(spec[k], (int, float))
+                          or not math.isfinite(spec[k]) or not (0 <= spec[k] <= 100)):
+            raise SpecError(f"{k} must be a finite number in [0, 100], got {spec[k]!r}")
+    if "out_dir" in spec and not isinstance(spec["out_dir"], str):
+        raise SpecError("out_dir must be a string")
+    return spec
+
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
@@ -51,6 +140,8 @@ def http_json(url, payload=None, timeout=30):
 
 def pick_machine(want):
     if want and want != "auto":
+        if want not in MACHINES:
+            raise SpecError(f"unknown machine {want!r} (auto or {sorted(MACHINES)})")
         return want
     best, best_load = None, None
     for name in TIE_ORDER:
@@ -69,19 +160,21 @@ def pick_machine(want):
     return best
 
 def upload_ref(ip, path, unique_name):
+    validate_safe_filename(unique_name, "upload filename")  # multipart header safety
     boundary = uuid.uuid4().hex
     with open(path, "rb") as f:
         blob = f.read()
     body = b""
     body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{unique_name}\"\r\nContent-Type: image/png\r\n\r\n".encode()
     body += blob + b"\r\n"
-    body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n".encode()
+    body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\nfalse\r\n".encode()
     body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\ninput\r\n".encode()
     body += f"--{boundary}--\r\n".encode()
     req = urllib.request.Request(f"http://{ip}:8188/upload/image", data=body,
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
     with opener.open(req, timeout=60) as r:
-        return json.load(r)["name"]
+        name = json.load(r).get("name")
+    return validate_safe_filename(name, "uploaded ref name")
 
 def flux2_base(spec, w, h):
     return {
@@ -151,67 +244,84 @@ def build_qwen2511(spec, ref_names):
 
 BUILDERS = {"flux2_t2i": build_flux2_t2i, "flux2_ref": build_flux2_ref, "qwen2511_edit": build_qwen2511}
 
+
 def main():
-    spec = json.load(open(sys.argv[1]))
+    if len(sys.argv) != 2:
+        fail("usage: run_gen.py <spec.json>")
+    with open(sys.argv[1]) as f:
+        spec = validate_spec(json.load(f))
     for pat in BANNED:
         if re.search(pat, spec["prompt"], re.I):
-            print(json.dumps({"ok": False, "error": f"banned word {pat!r} in prompt"}))
-            return
+            fail(f"banned word {pat!r} in prompt")
     route = spec["route"]
     machine = pick_machine(spec.get("machine", "auto"))
     ip = MACHINES[machine]
     log(f"machine: {machine} ({ip})")
     ref_names = []
     for i, rp in enumerate(spec.get("refs", [])):
-        ext = os.path.splitext(rp)[1] or ".png"
-        ref_names.append(upload_ref(ip, rp, f"{spec['prefix']}_ref{i}_{spec['seed']}{ext}"))
+        ext = os.path.splitext(rp)[1].lower()
+        # Unique per upload (uuid) + overwrite=false: parallel jobs with the
+        # same prefix/seed can no longer clobber each other's reference.
+        unique = f"{spec['prefix']}_ref{i}_{spec['seed']}_{uuid.uuid4().hex}{ext}"
+        ref_names.append(upload_ref(ip, rp, unique))
         log(f"uploaded ref {i}: {ref_names[-1]}")
     wf = BUILDERS[route](spec, ref_names)
     t0 = time.time()
-    resp = http_json(f"http://{ip}:8188/prompt", {"prompt": wf, "client_id": f"run_gen_{spec['seed']}"})
-    pid = resp["prompt_id"]
+    resp = http_json(f"http://{ip}:8188/prompt", {"prompt": wf, "client_id": f"run_gen_{spec['seed']}_{uuid.uuid4().hex[:8]}"})
+    pid = resp.get("prompt_id") if isinstance(resp, dict) else None
+    if not pid:
+        fail(f"submit failed: no prompt_id in response {resp!r}", machine=machine)
     log(f"submitted prompt_id={pid}")
     deadline = t0 + 1800
     while time.time() < deadline:
-        hist = http_json(f"http://{ip}:8188/history/{pid}", timeout=20)
-        entry = hist.get(pid)
+        try:
+            hist = http_json(f"http://{ip}:8188/history/{pid}", timeout=20)
+        except Exception as e:  # transient poll failure: keep waiting
+            log(f"poll error (retrying): {e}")
+            time.sleep(5)
+            continue
+        entry = hist.get(pid) if isinstance(hist, dict) else None
         if entry:
             st = entry.get("status", {})
             if st.get("completed"):
                 if st.get("status_str") != "success":
-                    print(json.dumps({"ok": False, "error": f"job status {st.get('status_str')}",
-                                      "machine": machine, "prompt_id": pid}))
-                    return
+                    fail(f"job status {st.get('status_str')}", machine=machine, prompt_id=pid)
                 outs = []
                 for node_out in entry.get("outputs", {}).values():
                     outs += node_out.get("images", [])
                 if not outs:
-                    print(json.dumps({"ok": False, "error": "no image outputs",
-                                      "machine": machine, "prompt_id": pid}))
-                    return
+                    fail("no image outputs", machine=machine, prompt_id=pid)
                 img = outs[0]
-                q = urllib.parse.urlencode({"filename": img["filename"],
-                                            "subfolder": img.get("subfolder", ""),
+                filename = validate_safe_filename(img.get("filename"), "output filename")
+                subfolder = img.get("subfolder", "")
+                if subfolder and (".." in subfolder.split("/") or subfolder.startswith("/")):
+                    fail(f"invalid output subfolder: {subfolder!r}", machine=machine, prompt_id=pid)
+                if img.get("type", "output") not in ("output", "input", "temp"):
+                    fail(f"invalid output type: {img.get('type')!r}", machine=machine, prompt_id=pid)
+                q = urllib.parse.urlencode({"filename": filename,
+                                            "subfolder": subfolder,
                                             "type": img.get("type", "output")})
                 with opener.open(f"http://{ip}:8188/view?{q}", timeout=120) as r:
                     blob = r.read()
                 out_dir = os.path.expanduser(spec.get("out_dir", "~/workspace/comfyui"))
                 os.makedirs(out_dir, exist_ok=True)
-                dest = os.path.join(out_dir, img["filename"])
-                with open(dest, "wb") as f:
-                    f.write(blob)
+                dest = safe_join(out_dir, filename)
+                atomic_write(dest, blob)
                 size = os.path.getsize(dest)
                 if size != len(blob):
-                    print(json.dumps({"ok": False, "error": f"size mismatch fetched {len(blob)} vs disk {size}",
-                                      "machine": machine, "prompt_id": pid}))
-                    return
+                    fail(f"size mismatch fetched {len(blob)} vs disk {size}",
+                         machine=machine, prompt_id=pid)
                 print(json.dumps({"ok": True, "file": dest, "bytes": size, "machine": machine,
                                   "prompt_id": pid, "duration_s": round(time.time() - t0, 1),
                                   "seed": spec["seed"], "route": route}))
                 return
         time.sleep(5)
-    print(json.dumps({"ok": False, "error": "timeout waiting for completion",
-                      "machine": machine, "prompt_id": pid}))
+    fail("timeout waiting for completion", machine=machine, prompt_id=pid)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        fail(f"{type(e).__name__}: {e}")
