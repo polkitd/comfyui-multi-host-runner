@@ -10,7 +10,7 @@ Spec fields:
   prefix   str  (SaveImage filename_prefix)
   refs     [paths]  (flux2_ref: 1-2 images; qwen2511_edit: 1 image)
   width/height  optional (default 1024x1536; edits default to ref size)
-  machine  "auto" (default, least-loaded) | a key from machines.json
+  machine  "auto" (default, least-loaded) | "spark1" | "spark2" | "a6000_1" | "a6000_2"
   steps    optional override
   guidance optional (flux2, default 4.0)
   cfg      optional (qwen2511, default 4.0)
@@ -21,21 +21,12 @@ duration_s, seed, route} or {ok:false, error}. Progress goes to stderr.
 """
 import json, math, os, re, sys, time, urllib.request, urllib.parse, uuid
 
-import os
-def _load_machines():
-    """Machine map from $COMFYUI_MACHINES (JSON) or machines.json beside this file."""
-    env = os.environ.get("COMFYUI_MACHINES")
-    if env:
-        return json.loads(env)
-    cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "machines.json")
-    if os.path.exists(cfg):
-        return json.load(open(cfg))
-    return {"host1": "192.0.2.10", "host2": "192.0.2.11"}  # example; replace via config
-MACHINES = _load_machines()
-PROXY = os.environ.get("COMFYUI_PROXY", "")  # e.g. "http://proxy-host:3130"; empty = direct
-opener = urllib.request.build_opener(
-    urllib.request.ProxyHandler({"http": PROXY} if PROXY else {}))
-TIE_ORDER = list(MACHINES)  # config order = dispatch preference
+DEFAULT_MACHINES = {"spark1": "192.0.2.20", "spark2": "192.0.2.21",
+            "a6000_1": "192.0.2.8", "a6000_2": "192.0.2.55"}
+MACHINES = dict(DEFAULT_MACHINES)  # replaced by load_machines() in main()
+TIE_ORDER = ["spark1", "spark2", "a6000_2", "a6000_1"]  # measured speed, fastest first
+PROXY = "http://proxy.example:3130"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": PROXY}))
 
 BANNED = (r'\bpins?\b', r'\bneedles?\b', r'\bspikes?\b', r'\bwrapp?(ed|ing|s)?\b')
 
@@ -84,10 +75,89 @@ def atomic_write(dest, blob):
     try:
         with open(tmp, "xb") as f:
             f.write(blob)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, dest)
+        fsync_dir(os.path.dirname(os.path.abspath(dest)))
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+MAX_PIXELS = 16777216
+MAX_BLOB_BYTES = 67108864
+
+def validate_host(host, name="machine"):
+    if not isinstance(host, str) or not HOST_RE.match(host) or ".." in host:
+        raise SpecError(f"invalid host for {name}: {host!r}")
+    return host
+
+def load_machines(defaults):
+    """Load config lazily (never at import) so bad config is a JSON error.
+    COMFYUI_MACHINES: JSON object name->host. Or COMFYUI_MACHINES_FILE /
+    machines.json next to this script: same shape. Falls back to defaults."""
+    raw = os.environ.get("COMFYUI_MACHINES")
+    data = None
+    if raw:
+        try:
+            data = json.loads(raw)
+        except Exception as e:
+            raise SpecError(f"COMFYUI_MACHINES is not valid JSON: {e}")
+    else:
+        path = os.environ.get("COMFYUI_MACHINES_FILE") or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "machines.json")
+        if os.path.isfile(path):
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+            except Exception as e:
+                raise SpecError(f"cannot load machines config {path}: {e}")
+    if data is None:
+        return {k: validate_host(v, k) for k, v in defaults.items()}
+    if not isinstance(data, dict) or not data:
+        raise SpecError("machines config must be a non-empty JSON object name->host")
+    out = {}
+    for k, v in data.items():
+        if not isinstance(k, str) or not PREFIX_RE.match(k):
+            raise SpecError(f"invalid machine name in config: {k!r}")
+        out[k] = validate_host(v, k)
+    return out
+
+def read_limited(resp, limit=MAX_BLOB_BYTES):
+    cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+    if cl is not None:
+        try:
+            if int(cl) > limit:
+                raise SpecError(f"output too large: {cl} bytes (limit {limit})")
+        except ValueError:
+            raise SpecError(f"invalid Content-Length: {cl!r}")
+    blob = resp.read(limit + 1)
+    if len(blob) > limit:
+        raise SpecError(f"output too large: >{limit} bytes")
+    if not blob:
+        raise SpecError("empty output blob")
+    return blob
+
+def select_output(entry, node_id, keys):
+    """Prefer the known Save node; never silently take a preview/other node."""
+    outputs = entry.get("outputs", {}) if isinstance(entry, dict) else {}
+    node_out = outputs.get(str(node_id))
+    if isinstance(node_out, dict):
+        for key in keys:
+            vals = node_out.get(key) or []
+            if vals:
+                return vals[0]
+    raise SpecError(f"no output from expected save node {node_id} (keys {keys})")
+
+def fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 def validate_spec(spec):
     if not isinstance(spec, dict):
@@ -124,6 +194,13 @@ def validate_spec(spec):
         if k in spec and (isinstance(spec[k], bool) or not isinstance(spec[k], (int, float))
                           or not math.isfinite(spec[k]) or not (0 <= spec[k] <= 100)):
             raise SpecError(f"{k} must be a finite number in [0, 100], got {spec[k]!r}")
+    if len(spec["prompt"]) > 20000:
+        raise SpecError("prompt too long (>20000 chars)")
+    if len(spec["prefix"]) > 100:
+        raise SpecError("prefix too long (>100 chars)")
+    _w, _h = spec.get("width", 1024), spec.get("height", 1536)
+    if _is_int(_w) and _is_int(_h) and _w * _h > MAX_PIXELS:
+        raise SpecError(f"width*height {_w*_h} exceeds limit {MAX_PIXELS}")
     if "out_dir" in spec and not isinstance(spec["out_dir"], str):
         raise SpecError("out_dir must be a string")
     return spec
@@ -248,6 +325,8 @@ BUILDERS = {"flux2_t2i": build_flux2_t2i, "flux2_ref": build_flux2_ref, "qwen251
 def main():
     if len(sys.argv) != 2:
         fail("usage: run_gen.py <spec.json>")
+    global MACHINES
+    MACHINES = load_machines(DEFAULT_MACHINES)
     with open(sys.argv[1]) as f:
         spec = validate_spec(json.load(f))
     for pat in BANNED:
@@ -272,6 +351,11 @@ def main():
     if not pid:
         fail(f"submit failed: no prompt_id in response {resp!r}", machine=machine)
     log(f"submitted prompt_id={pid}")
+    try:
+        with open(os.path.expanduser("~/workspace/direct_chat/my_prompt_ids.txt"), "a") as f:
+            f.write(pid + "\n")
+    except OSError:
+        pass
     deadline = t0 + 1800
     while time.time() < deadline:
         try:
@@ -286,12 +370,11 @@ def main():
             if st.get("completed"):
                 if st.get("status_str") != "success":
                     fail(f"job status {st.get('status_str')}", machine=machine, prompt_id=pid)
-                outs = []
-                for node_out in entry.get("outputs", {}).values():
-                    outs += node_out.get("images", [])
-                if not outs:
-                    fail("no image outputs", machine=machine, prompt_id=pid)
-                img = outs[0]
+                save_node = "11" if route == "qwen2511_edit" else "13"
+                try:
+                    img = select_output(entry, save_node, ("images",))
+                except SpecError as e:
+                    fail(str(e), machine=machine, prompt_id=pid)
                 filename = validate_safe_filename(img.get("filename"), "output filename")
                 subfolder = img.get("subfolder", "")
                 if subfolder and (".." in subfolder.split("/") or subfolder.startswith("/")):
@@ -302,7 +385,22 @@ def main():
                                             "subfolder": subfolder,
                                             "type": img.get("type", "output")})
                 with opener.open(f"http://{ip}:8188/view?{q}", timeout=120) as r:
-                    blob = r.read()
+                    blob = read_limited(r)
+                try:
+                    import io
+                    from PIL import Image
+                    with Image.open(io.BytesIO(blob)) as _im:
+                        _im.verify()
+                    with Image.open(io.BytesIO(blob)) as _im:
+                        _im.load()
+                        if _im.width * _im.height > MAX_PIXELS:
+                            fail(f"output image too large: {_im.width}x{_im.height}",
+                                 machine=machine, prompt_id=pid)
+                except SystemExit:
+                    raise
+                except Exception as e:
+                    fail(f"output is not a decodable image: {e}",
+                         machine=machine, prompt_id=pid)
                 out_dir = os.path.expanduser(spec.get("out_dir", "~/workspace/comfyui"))
                 os.makedirs(out_dir, exist_ok=True)
                 dest = safe_join(out_dir, filename)
